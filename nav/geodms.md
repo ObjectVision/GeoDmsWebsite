@@ -34,6 +34,7 @@
   * [[Data Source]]
     * [[StorageManager]]
     * [[Strategic decoupling]]
+    * [[Storage names with a signature|Storage-names-with-a-signature]]
     * [[GeoDMS Default Tiling]]
     * [[Open Data]]
   * [[Expression]]
