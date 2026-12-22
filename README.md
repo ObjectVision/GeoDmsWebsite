@@ -25,7 +25,7 @@ The wikis can link to each other (and to themselves) with their normal github wi
 **Removing a wiki:** undo those three steps and take its link out of `template/_includes/masthead.html`. The next deploy deletes its folder from the server, because the deploy removes whatever the build no longer produces. Links from the other wikis to its github url then stay github links.
 
 # Automatic deployment (recommended)
-The Github Actions workflow [.github/workflows/build-and-deploy.yml](.github/workflows/build-and-deploy.yml) builds all sites and deploys them to geodms.nl over FTPS. No local installation is needed. On a public repository Github Actions is free of charge.
+The Github Actions workflow [.github/workflows/build-and-deploy.yml](.github/workflows/build-and-deploy.yml) builds all sites and deploys them to geodms.nl over sftp. No local installation is needed. On a public repository Github Actions is free of charge.
 
 It runs:
 - **nightly** (03:17 UTC) — change the `cron:` line in the workflow to alter the frequency, e.g. `"17 3 * * 1"` for weekly on Monday;
@@ -36,14 +36,13 @@ One-time setup, in this repository under *Settings -> Secrets and variables -> A
 
 | Kind     | Name             | Value                                              |
 |----------|------------------|----------------------------------------------------|
-| Secret   | `FTP_SERVER`     | hostname of the webserver                          |
-| Secret   | `FTP_USERNAME`   | ftp account name                                   |
-| Secret   | `FTP_PASSWORD`   | ftp account password                               |
-| Variable | `FTP_SERVER_DIR` | optional; remote deploy dir, default `public_html/` |
+| Secret   | `SFTP_KEY`       | private key of the sftp user `gh-geodms` on the webserver |
 
-The deploy action ([SamKirkland/FTP-Deploy-Action](https://github.com/SamKirkland/FTP-Deploy-Action)) keeps a state file (`.ftp-deploy-sync-state.json`) on the server so subsequent deploys only transfer changed files. It never deletes files it did not upload itself, so hand-placed files (e.g. `.htaccess`, `robots.txt`) are left alone; pages removed from a wiki linger on the server until removed by hand.
+The address of the webserver and the key it identifies itself with are at the top of the workflow.
 
-Every run keeps the built site as an artifact for a week. The webserver sometimes refuses the connection from a Github runner, so the deploy is tried up to four times, each attempt in a job of its own on a fresh runner; the comments in the workflow say why. If every attempt is refused, the run fails, and that run's artifact can be uploaded by hand with `deploy_local_winscp.ps1 -SkipBuild`.
+[deploy_sftp.py](deploy_sftp.py) keeps a list of the uploaded files (`.deploy-manifest.json`) on the server, so subsequent deploys only transfer changed files. A page that disappears from a wiki is deleted from the server by the next deploy. Files that were placed there by hand are not on that list and are left alone.
+
+Every run keeps the built site as an artifact for a week.
 
 # Local usage
 Requirements: [Python](https://www.python.org/downloads/), [Ruby](https://jekyllrb.com/docs/installation/) and the Jekyll and Bundler gems (`gem install jekyll bundler`, then `bundle install` inside `template/`).
@@ -60,11 +59,13 @@ This will, per site:
 
 and finally write `_out/sitemap.txt`. With `--serve` the whole result is served at http://localhost:8000. `--sites` rebuilds a subset; the other sites' output stays untouched in `_out/`.
 
-To upload a locally built site to the webserver, store a WinSCP site with the ftp credentials once and run:
+To upload a locally built site to the webserver, from a machine whose ssh key has access to it:
 
 ```
-.\deploy_local_winscp.ps1 -Site "<stored WinSCP site name>"
+python deploy_sftp.py _out <host>:/var/www/geodms.nl
 ```
+
+`<host>` is the name of the webserver in your `~/.ssh/config`.
 
 # The page tree in the left column
 

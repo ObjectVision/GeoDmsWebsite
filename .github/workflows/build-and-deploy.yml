@@ -1,4 +1,4 @@
-# Builds the static site from the GeoDMS wiki and deploys it to geodms.nl over FTPS.
+# Builds the static site from the GeoDMS wiki and deploys it to geodms.nl over sftp.
 #
 # Triggers:
 # - manual (Actions tab -> "Build and deploy geodms.nl" -> Run workflow), with an
@@ -7,12 +7,10 @@
 # - repository_dispatch event "wiki-updated", sent by the ObjectVision/GeoDMS repo
 #   when a wiki page changes (see extra/wiki-updated-trigger-for-GeoDMS-repo.yml)
 #
-# Required repository secrets (Settings -> Secrets and variables -> Actions):
-#   FTP_SERVER    hostname of the webserver, e.g. ftp.example.nl
-#   FTP_USERNAME  ftp account name
-#   FTP_PASSWORD  ftp account password
-# Optional repository variable:
-#   FTP_SERVER_DIR  remote directory to deploy into, default "public_html/"
+# Required repository secret (Settings -> Secrets and variables -> Actions):
+#   SFTP_KEY   private key of the sftp user gh-geodms on our own webserver
+#
+# That user can do nothing but sftp, and sees the web root of geodms.nl as /site.
 #
 # The build runs on windows-latest because template/Gemfile.lock is pinned to the
 # x64-mingw-ucrt platform. To move to ubuntu, first run
@@ -49,11 +47,14 @@ concurrency:
   group: build-and-deploy
   cancel-in-progress: false
 
-# where this run publishes, decided once for all the deploy attempts below.
-# With preview, this publishes to geodms.nl/new/, which touches nothing else.
+# where this run publishes. With preview, this publishes to geodms.nl/new/, which touches
+# nothing else.
 env:
-  LOCAL_DIR: ${{ inputs.preview && '_out/new/' || '_out/' }}
-  SERVER_DIR: ${{ inputs.preview && format('{0}new/', vars.FTP_SERVER_DIR || 'public_html/') || (vars.FTP_SERVER_DIR || 'public_html/') }}
+  LOCAL_DIR: ${{ inputs.preview && '_out/new' || '_out' }}
+  SERVER_DIR: ${{ inputs.preview && '/site/new' || '/site' }}
+  # our webserver, and the key it identifies itself with
+  SERVER_ADDRESS: 37.97.226.58
+  SERVER_HOST_KEY: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFH3HeBw6fTv+SVJ1Jh7lB2UIGuZip7IoVmC45qMGJny
 
 jobs:
   build:
@@ -75,11 +76,9 @@ jobs:
       - name: Convert wikis to static html
         run: python convert_wiki_to_static_html.py ${{ inputs.preview && '--preview new' || '' }} ${{ inputs.indexnow_all && '--indexnow-all' || '' }}
 
-      # The deploy attempts take the site from here, and with dry_run it is the result. It is
-      # also what to upload by hand when every attempt was refused: unpack it into _out/ and
-      # run deploy_local_winscp.ps1 -SkipBuild. Hidden files are included on purpose:
-      # .well-known/security.txt is part of the site, and a file the deploy does not see is
-      # a file it deletes from the server.
+      # The deploy takes the site from here, and with dry_run it is the result. Hidden files
+      # are included on purpose: .well-known/security.txt is part of the site, and a file the
+      # deploy does not see is a file it deletes from the server.
       - name: Keep the site for the deploy
         uses: actions/upload-artifact@v7
         with:
@@ -96,133 +95,53 @@ jobs:
           path: indexnow-payload.json
           retention-days: 1
 
-  # The webserver refuses a deploy now and then: the ftp control connection times out on
-  # port 21 before a single file is sent, while the same host answers from an office
-  # connection. What the run history says about it, from early August to late September:
-  # 25 of 60 runs were refused on their first attempt. Waiting on the same runner, for up
-  # to three quarters of an hour, got one of those 25 through; a later run, on a fresh
-  # runner, went through about half the time. That points at the runner's address rather
-  # than at the moment, and not at the size of the upload either, since the refusal comes
-  # before anything is sent.
-  #
-  # So every attempt is a job of its own, which gets a fresh runner and with it most likely
-  # a different address. The waits in between are for the case where the host itself is
-  # briefly down.
-  #
-  # A refused attempt records the runner's address and which ports of the host answered
-  # from it, which is what the hosting party needs to find the block in their firewall.
-  # If port 22 answers where 21 does not, sftp is a way around it; if nothing answers, the
-  # block is on the whole address and only the hosting party can lift it.
-  deploy-1:
+  deploy:
     needs: build
     if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    env:
-      WAIT_SECONDS: 0
-    outputs:
-      done: ${{ steps.ftp.outcome == 'success' }}
-    steps: &deploy-steps
-      - name: Wait before trying again
-        if: ${{ env.WAIT_SECONDS != '0' }}
-        run: sleep "$WAIT_SECONDS"
+    steps:
+      # before the download, because a checkout empties the directory
+      - uses: actions/checkout@v7
 
       - uses: actions/download-artifact@v8
         with:
           name: geodms.nl-site
           path: _out/
 
-      - name: Deploy to geodms.nl
-        id: ftp
-        continue-on-error: true
-        uses: SamKirkland/FTP-Deploy-Action@v4.4.0
-        with:
-          server: ${{ secrets.FTP_SERVER }}
-          username: ${{ secrets.FTP_USERNAME }}
-          password: ${{ secrets.FTP_PASSWORD }}
-          protocol: ftps
-          local-dir: ${{ env.LOCAL_DIR }}
-          server-dir: ${{ env.SERVER_DIR }}
-
-      - name: Record what the webserver refused
-        if: ${{ steps.ftp.outcome == 'failure' }}
+      - name: Set up the connection to the webserver
         env:
-          FTP_SERVER: ${{ secrets.FTP_SERVER }}
+          SFTP_KEY: ${{ secrets.SFTP_KEY }}
         run: |
-          echo "This runner's address: $(curl -sS --max-time 10 https://api.ipify.org || echo unknown)"
-          for port in 21 22 443; do
-            if timeout 10 bash -c "exec 3<>/dev/tcp/$FTP_SERVER/$port" 2>/dev/null; then
-              echo "port $port: answers"
-            else
-              echo "port $port: no answer"
-            fi
-          done
-          echo "::warning::The webserver refused the deploy from this runner."
+          umask 077 # ssh refuses a key or a config that others can read or change
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SFTP_KEY" > ~/.ssh/deploy_key
+          echo "$SERVER_ADDRESS $SERVER_HOST_KEY" >> ~/.ssh/known_hosts
+          cat >> ~/.ssh/config <<EOF
+          Host webserver
+            HostName $SERVER_ADDRESS
+            User gh-geodms
+            IdentityFile ~/.ssh/deploy_key
+            IdentitiesOnly yes
+            StrictHostKeyChecking yes
+          EOF
 
-  deploy-2:
-    needs: deploy-1
-    if: ${{ needs.deploy-1.outputs.done != 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    env:
-      WAIT_SECONDS: 120
-    outputs:
-      done: ${{ steps.ftp.outcome == 'success' }}
-    steps: *deploy-steps
+      - name: Deploy to geodms.nl
+        run: python3 deploy_sftp.py "$LOCAL_DIR" "webserver:$SERVER_DIR"
 
-  deploy-3:
-    needs: deploy-2
-    if: ${{ needs.deploy-2.outputs.done != 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    env:
-      WAIT_SECONDS: 600
-    outputs:
-      done: ${{ steps.ftp.outcome == 'success' }}
-    steps: *deploy-steps
-
-  deploy-4:
-    needs: deploy-3
-    if: ${{ needs.deploy-3.outputs.done != 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    env:
-      WAIT_SECONDS: 1800
-    outputs:
-      done: ${{ steps.ftp.outcome == 'success' }}
-    steps: *deploy-steps
-
-  # The attempts themselves never fail, so this decides how the run ends: it fails when
-  # none of them got through. After one that did, it tells IndexNow about the changed
-  # pages, so the urls are live before we announce them.
+  # A job of its own, after the deploy, so the urls are live before we announce them.
   announce:
-    needs: [deploy-1, deploy-2, deploy-3, deploy-4]
-    if: ${{ !cancelled() && !inputs.dry_run }}
+    needs: deploy
+    if: ${{ !inputs.preview }}
     runs-on: ubuntu-latest
     steps:
-      - name: Say which attempt got through
-        run: |
-          if   [ "${{ needs.deploy-1.outputs.done }}" = "true" ]; then n=1
-          elif [ "${{ needs.deploy-2.outputs.done }}" = "true" ]; then n=2
-          elif [ "${{ needs.deploy-3.outputs.done }}" = "true" ]; then n=3
-          elif [ "${{ needs.deploy-4.outputs.done }}" = "true" ]; then n=4
-          else
-            echo "::error::No deploy attempt got through, so geodms.nl still serves the previous build. The site is the artifact of this run: unpack it into _out/ and run deploy_local_winscp.ps1 -SkipBuild from a connection the host accepts."
-            exit 1
-          fi
-          if [ "$n" != "1" ]; then
-            echo "::warning::The webserver refused the earlier attempts; the deploy went through on attempt $n."
-          fi
-
       # Tell Bing (and Yandex, Seznam, Naver) which pages changed. No account needed:
       # ownership is proven by the key file that was just deployed to the site root.
       - uses: actions/download-artifact@v8
-        if: ${{ !inputs.preview }}
         with:
           name: indexnow-payload
 
       - name: Notify IndexNow of changed pages
-        if: ${{ !inputs.preview }}
         run: |
           count=$(jq '.urlList | length' indexnow-payload.json)
           if [ "$count" = "0" ]; then

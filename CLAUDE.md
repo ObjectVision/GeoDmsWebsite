@@ -113,22 +113,17 @@ Github Actions, `.github/workflows/build-and-deploy.yml`: nightly, on a wiki-upd
 dispatch, or manually. Manual runs take *preview* (deploys to geodms.nl/new/, marked noindex,
 no sitemap and no IndexNow) and *dry_run* (build only).
 
-The build job keeps the site as an artifact of the run for a week, and the deploy is up to
-four jobs that each take it from there. The webserver refuses a deploy now and then:
-`ETIMEDOUT` on the ftp control connection, before a single file is sent, while the same host
-answers from an office connection. Waiting on the same runner almost never helps, for up to
-three quarters of an hour; a later run on a fresh runner gets through about half the time. So
-the refusal goes with the runner's address more than with the moment or the size of the
-upload, and every attempt is a job of its own, on a fresh runner. objectvision.nl deploys to
-the same server from the same kind of runner and is refused the same way.
+The build job keeps the site as an artifact of the run for a week, and the deploy job takes it
+from there. `deploy_sftp.py` uploads it over sftp to our own webserver, a VPS at TransIP, as the
+user `gh-geodms`. That user can do nothing but sftp and sees the web root as `/site`; its
+private key is the repository secret `SFTP_KEY`.
 
-A refused attempt logs the runner's address and which of ports 21, 22 and 443 answered from
-it. That is what the hosting party needs to find the block, and it shows whether sftp on port
-22 would get around it.
+Only what changed since the previous deploy is uploaded, according to `.deploy-manifest.json` on
+the server. Delete that file to force a full upload. The deploy deletes only files on that list,
+so a file placed by hand stays. `/tests/` and `/downloads/` are not in the web root: the
+webserver serves them from another disk, and no deploy touches them.
 
-If all four attempts fail, the run fails and `deploy_local_winscp.ps1` is the fallback: unpack
-that run's artifact into `_out/` and upload with `-SkipBuild` from a machine that is not
-blocked.
+The same script uploads from an office machine that has access to the server, see the README.
 
 ## Git
 
