@@ -8,6 +8,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -61,6 +62,12 @@ LLMS_GROUPING = {
         "category_prefix": "Operators",  # "GeoDMS: Operators: Aggregation functions"
         "rest": "Glossary and other pages",
     },
+}
+
+# Pages that no wiki holds: made elsewhere, published there as a file of a release, and served
+# in a folder of a site. Key: the site and the folder; value: where the build takes the page.
+EXTRA_PAGES = {
+    ("rsopen", "stroomschema"): "https://github.com/ObjectVision/GeoDmsFlowChart/releases/download/pages/rsopen.html",
 }
 
 OUT_ROOT = "_out"
@@ -1213,6 +1220,42 @@ def build_site(site_name:str, dicts_by_site:dict, run_jekyll:bool=True):
     clean_html_files(f"{OUT_ROOT}{baseurl}", baseurl)
     return pages
 
+def download_page(url:str, attempts:int=3):
+    # the page, or None when it cannot be had or is not a whole html page
+    for attempt in range(attempts):
+        if attempt:
+            time.sleep(5 * attempt)
+        try:
+            with urllib.request.urlopen(url, timeout=60) as response:
+                page = response.read()
+        except OSError as error:  # URLError, HTTPError and a timeout are all of this kind
+            print(f"{url}: {error}")
+            continue
+        if page.lstrip()[:15].lower() == b"<!doctype html>" and page.rstrip().endswith(b"</html>"):
+            return page
+        print(f"{url}: not a whole html page")
+    return None
+
+def add_extra_pages(selected:list):
+    # A page that cannot be downloaded must not stop the wikis from being published, and the
+    # deploy deletes what the build does not produce. So the page that is online now stays.
+    for (site_name, folder), url in EXTRA_PAGES.items():
+        if site_name not in selected:
+            continue
+        baseurl = SITES[site_name]["baseurl"]
+        page = download_page(url)
+        if page is None:
+            published = f"{SITE_URL}{baseurl.removeprefix(PREVIEW_PREFIX)}/{folder}/index.html"
+            page = download_page(published, attempts=1)
+            if page is None:
+                print(f"WARNING: {baseurl}/{folder}/ is left out: neither {url} nor {published} gave the page")
+                continue
+            print(f"WARNING: {baseurl}/{folder}/ keeps the page that is online now")
+        target = pathlib.Path(f"{OUT_ROOT}{baseurl}/{folder}/index.html")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(page)
+        print(f"{baseurl}/{folder}/: {len(page):,} bytes")
+
 if __name__=="__main__":
     parser = argparse.ArgumentParser(description=f"Convert the Github wikis of {', '.join(SITES)} to one static html site in {OUT_ROOT}/.")
     parser.add_argument("--sites", default=",".join(SITES), help="comma-separated subset of sites to (re)build, default all")
@@ -1253,6 +1296,9 @@ if __name__=="__main__":
     all_pages = []
     for site_name in [s for s in SITES if s in selected]:
         all_pages += build_site(site_name, dicts_by_site, run_jekyll=run_jekyll)
+
+    if run_jekyll:  # after jekyll, which cleans the folder of its site
+        add_extra_pages(selected)
 
     # a preview is not the site: it must not claim the sitemap, the security contact or a
     # place in anyone's index

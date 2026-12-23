@@ -24,6 +24,8 @@ The wikis can link to each other (and to themselves) with their normal github wi
 
 **Removing a wiki:** undo those three steps and take its link out of `template/_includes/masthead.html`. The next deploy deletes its folder from the server, because the deploy removes whatever the build no longer produces. Links from the other wikis to its github url then stay github links.
 
+**A page that no wiki holds**, such as the flow chart of RSopen at `/rsopen/stroomschema/`, is listed in `EXTRA_PAGES` in the script. The build downloads it from a release of the repository that makes it. When that fails, the page that is online stays and the wikis are published as usual.
+
 # Automatic deployment (recommended)
 The Github Actions workflow [.github/workflows/build-and-deploy.yml](.github/workflows/build-and-deploy.yml) builds all sites and deploys them to geodms.nl over sftp. No local installation is needed. On a public repository Github Actions is free of charge.
 
