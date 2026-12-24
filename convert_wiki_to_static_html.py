@@ -821,11 +821,21 @@ def get_number_of_leading_spaces(line:str) -> int:
 SECTION_LINE_RE = re.compile(r"^\s*[-*]\s+(\S.*?)\s*$")
 
 
+def find_extra_page(url:str):
+    # the (site, folder) of EXTRA_PAGES that this url leads to, or None
+    for site_name, folder in EXTRA_PAGES:
+        baseurl = SITES[site_name]["baseurl"].removeprefix(PREVIEW_PREFIX)
+        if url.rstrip("/") == f"{SITE_URL}{baseurl}/{folder}":
+            return (site_name, folder)
+    return None
+
 def get_navigation_structure_from_sidebar(sidebar_fn:str):
-    # returns (navigation_structure, sections), where sections maps the key of a heading
-    # without a page of its own to its title; those get a generated stub page, see build_site
+    # returns (navigation_structure, sections, extra_links). sections maps the key of a heading
+    # without a page of its own to its title, and extra_links the key of a link to a page of
+    # EXTRA_PAGES to its title and that page; both get a generated stub page, see build_site
     navigation_structure = {}
     sections = {}
+    extra_links = {}
     previous_level = -1
     previous_parent = None
     parent_stack = []
@@ -870,6 +880,9 @@ def get_navigation_structure_from_sidebar(sidebar_fn:str):
                     key = target.replace(" ", "-").lower().replace("...", "-")
                 else:
                     link_alias, raw_key, key = get_filename_key_from_md_link(external_links[0], "[", "]")
+                    extra_page = find_extra_page(md_page_link.group(2)) if md_page_link else None
+                    if extra_page:
+                        extra_links[key] = (raw_key, extra_page)
 
             # The stack holds [item, indent-of-its-children]. Unwind to this line's own level
             # first: dedenting by two levels at once used to pop only one, which handed the
@@ -889,7 +902,7 @@ def get_navigation_structure_from_sidebar(sidebar_fn:str):
             previous_parent = [key,raw_key]
             previous_level = leading_spaces
 
-    return navigation_structure, sections
+    return navigation_structure, sections, extra_links
 
 def generate_sitemap(output_fn):
     site_html_files = sorted(glob.glob(f"{OUT_ROOT}/**/*.html", recursive=True))
@@ -1068,7 +1081,7 @@ def collect_last_modified(wiki_dir:str) -> dict:
     return result
 
 def collect_site_dicts(site_name:str):
-    # returns (wiki_md_files, wiki_file_dict, wiki_image_dict, navigation_structure, sections)
+    # returns (wiki_md_files, wiki_file_dict, wiki_image_dict, navigation_structure, sections, extra_links)
     wiki_dir = f"wikis/{site_name}"
 
     wiki_image_dict = {}
@@ -1092,7 +1105,7 @@ def collect_site_dicts(site_name:str):
             wiki_image_dict[rel_path.lower()] = file
 
     wiki_file_dict = {}
-    navigation_structure, sections = {}, {}
+    navigation_structure, sections, extra_links = {}, {}, {}
     wiki_md_files = [f for f in glob.glob(f"{wiki_dir}/**/*.md", recursive=True)
                      if os.path.basename(f).lower() not in NOT_A_PAGE]
 
@@ -1101,7 +1114,7 @@ def collect_site_dicts(site_name:str):
     # way a reader of the website needs them.
     nav_override = f"{NAV_DIR}/{site_name}.md"
     if os.path.isfile(nav_override):
-        navigation_structure, sections = get_navigation_structure_from_sidebar(nav_override)
+        navigation_structure, sections, extra_links = get_navigation_structure_from_sidebar(nav_override)
         print(f"{site_name}: page tree from {nav_override}, not from the wiki sidebar")
 
     for file in wiki_md_files:
@@ -1110,19 +1123,19 @@ def collect_site_dicts(site_name:str):
 
         if "_Sidebar" in file:
             if not navigation_structure:
-                navigation_structure, sections = get_navigation_structure_from_sidebar(file)
+                navigation_structure, sections, extra_links = get_navigation_structure_from_sidebar(file)
             continue
 
         if "_Footer" in file:
             continue
 
-    return (wiki_md_files, wiki_file_dict, wiki_image_dict, navigation_structure, sections)
+    return (wiki_md_files, wiki_file_dict, wiki_image_dict, navigation_structure, sections, extra_links)
 
 def build_site(site_name:str, dicts_by_site:dict, run_jekyll:bool=True):
     site = SITES[site_name]
     baseurl = site["baseurl"]
     wiki_dir = f"wikis/{site_name}"
-    wiki_md_files, wiki_file_dict, wiki_image_dict, navigation_structure, sections = dicts_by_site[site_name]
+    wiki_md_files, wiki_file_dict, wiki_image_dict, navigation_structure, sections, extra_links = dicts_by_site[site_name]
     all_file_dicts = {name: dicts[1] for name, dicts in dicts_by_site.items()}
 
     # reset the generated template inputs of the previous site
@@ -1189,6 +1202,25 @@ def build_site(site_name:str, dicts_by_site:dict, run_jekyll:bool=True):
                       "url": f"{SITE_URL}{baseurl}/docs/{urllib.parse.quote(key)}.html",
                       "lastmod": None, "site": site_name})
 
+    # A link in the sidebar to a page of EXTRA_PAGES has no wiki page behind it either, and
+    # just-the-docs lists only pages, so write a stub at the address of that page. That puts it
+    # in the menu, in the place it has in the sidebar; add_extra_pages then writes the page
+    # itself over the stub. When it cannot get the page, the stub with its link is what is left.
+    for key, (title, (extra_site, folder)) in extra_links.items():
+        if extra_site != site_name:
+            continue
+        if key in wiki_file_dict:
+            sys.exit(f"{site_name}: the link '{title}' has the same name as a wiki page; "
+                     f"rename the link, a stub would overwrite {wiki_file_dict[key]}")
+        parent, level, has_children = navigation_structure[key]
+        header = generate_md_header(title, key, nav_parent_title(parent, wiki_file_dict),
+                                    level, has_children, True)
+        header = header.removesuffix("---\n") + f"permalink: /{folder}/\n---\n"
+        with open(f"{TEMPLATE_DIR}/docs/{key}.md", "w", encoding="utf-8") as fn:
+            fn.write(f"{header}# **{title}**\n\n[{title}]({EXTRA_PAGES[extra_site, folder]})\n")
+        pages.append({"key": key, "title": title, "description": "", "llms_description": "", "breadcrumb": [],
+                      "url": f"{SITE_URL}{baseurl}/{folder}/", "lastmod": None, "site": site_name})
+
     # serve the downloaded github-hosted images from our own assets folder
     if os.path.isdir(EXTERNAL_IMAGE_DIR):
         shutil.copytree(EXTERNAL_IMAGE_DIR, f"{TEMPLATE_DIR}/assets/img/{EXTERNAL_IMAGE_SUBDIR}", dirs_exist_ok=True)
@@ -1248,7 +1280,7 @@ def add_extra_pages(selected:list):
             published = f"{SITE_URL}{baseurl.removeprefix(PREVIEW_PREFIX)}/{folder}/index.html"
             page = download_page(published, attempts=1)
             if page is None:
-                print(f"WARNING: {baseurl}/{folder}/ is left out: neither {url} nor {published} gave the page")
+                print(f"WARNING: {baseurl}/{folder}/ has no page or only its stub: neither {url} nor {published} gave the page")
                 continue
             print(f"WARNING: {baseurl}/{folder}/ keeps the page that is online now")
         target = pathlib.Path(f"{OUT_ROOT}{baseurl}/{folder}/index.html")
